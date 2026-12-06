@@ -16,27 +16,24 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: |
-          mkdir -p ./cache/app
-          mkdir -p ./cache/.gradle
-      - name: Cache something
-        uses: actions/cache@v6
-        with:
-          path: ./cache
-          key: ${{ runner.os }}-test-${{ github.sha }}
-          restore-keys: |
-            ${{ runner.os }}-test-
-            ${{ runner.os }}-
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
-      - name: Build with GitHub Actions cache
+
+      # Forgejo の runner は dind を使うため、compose の bind mount はジョブ
+      # コンテナのファイルを見られない。ソースはイメージに焼き込み、ビルド
+      # キャッシュは gha cache で永続化する(dind の builder prune は 5 分ごと)。
+      - name: Build test image
         run: |
           docker buildx build \
+            --load \
             --cache-from type=gha \
             --cache-to type=gha,mode=max \
+            -t kinfra-test:ci \
             -f Dockerfile_test .
 
-      - run: docker compose -f compose.test.yml up test --exit-code-from test
+      # --no-build: イメージは上でビルド済み。compose に build を残してある
+      # のはローカル実行用。
+      - run: docker compose -f compose.test.yml up --no-build test --exit-code-from test
       - run: docker compose -f compose.test.yml logs
         if: always()

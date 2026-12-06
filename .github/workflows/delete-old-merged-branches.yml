@@ -15,24 +15,64 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup GitHub CLI
+      # gh CLI は act イメージ(Forgejo の runner)に無く、gh は GitHub 固有の
+      # エンドポイントも使うため Forgejo では動かない。GitHub / Forgejo ともに
+      # 同じ REST API なので、curl + jq で両方を叩く。
+      - name: Delete merged branches older than 30 days
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          API_URL: ${{ github.api_url }}
+          SERVER_URL: ${{ github.server_url }}
         run: |
-          gh --version
+          set -eu
+          api="${API_URL:-}"
+          if [ -z "$api" ]; then
+            case "$SERVER_URL" in
+              https://github.com) api="https://api.github.com" ;;
+              *) api="$SERVER_URL/api/v3" ;;
+            esac
+          fi
+          cutoff=$(date -u -d '-30 days' +%s)
+          echo "API=$api cutoff=$(date -u -d "@$cutoff" +%F)"
 
-      - name: Get merged branches older than 30 days
-        run: |
-          # マージ済みPRのブランチを取得し、30日以上前のものをフィルタリング
-          gh pr list --state merged --json headRefName,mergedAt --jq '
-            .[] | select(.mergedAt < (now - 2592000)) | .headRefName
-          ' | sort | uniq > merged_branches.txt
-          echo "Branches to delete:"
+          : > candidates.txt
+          page=1
+          while [ "$page" -le 20 ]; do
+            body=$(curl -fsS \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$api/repos/$REPO/pulls?state=closed&per_page=100&page=$page") \
+              || { echo "::error::pulls の取得に失敗した (page $page)"; exit 1; }
+            n=$(printf '%s' "$body" | jq 'length')
+            [ "$n" -gt 0 ] || break
+            printf '%s' "$body" | jq -r --argjson cut "$cutoff" '
+              .[]
+              | select(.merged_at != null)
+              | (.merged_at | fromdateiso8601) as $t
+              | select($t < $cut)
+              | .head.ref
+            ' >> candidates.txt
+            [ "$n" -lt 100 ] && break
+            page=$((page + 1))
+          done
+
+          sort -u candidates.txt > merged_branches.txt
+          echo "削除対象ブランチ:"
           cat merged_branches.txt
 
-      - name: Delete branches
-        run: |
-          while read branch; do
-            if [ -n "$branch" ] && [ "$branch" != "main" ] && [ "$branch" != "master" ]; then
-              echo "Deleting branch: $branch"
-              gh branch delete "$branch" --force || echo "Failed to delete $branch (may not exist or protected)"
-            fi
+          while IFS= read -r branch; do
+            [ -n "$branch" ] || continue
+            case "$branch" in main|master) continue ;; esac
+            enc=$(python3 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$branch")
+            echo "Deleting branch: $branch"
+            code=$(curl -sS -o /tmp/del.out -w '%{http_code}' -X DELETE \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              "$api/repos/$REPO/branches/$enc")
+            case "$code" in
+              204) echo "  -> 204 deleted" ;;
+              404) echo "  -> 404 (存在しない)" ;;
+              409|422) echo "  -> $code (保護中・削除不可)" ;;
+              *) echo "  -> $code FAILED"; cat /tmp/del.out; exit 1 ;;
+            esac
           done < merged_branches.txt

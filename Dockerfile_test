@@ -1,4 +1,4 @@
-FROM eclipse-temurin:25.0.5.1_2-jdk-noble
+FROM eclipse-temurin:25.0.3_9-jdk-noble
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -15,9 +15,9 @@ RUN apt-get update && \
         if($0 == "35BAA0B33E9EB396F59CA838C0BA5CE6DC6315A3") \
           print "Mozilla key verified"; \
         else exit 1 }' && \
-    printf "Types: deb\nURIs: https://packages.mozilla.org/apt\nSuites: mozilla\nComponents: main\nSigned-By: /etc/apt/keyrings/packages.mozilla.org.asc\n" \
+    printf 'Types: deb\nURIs: https://packages.mozilla.org/apt\nSuites: mozilla\nComponents: main\nSigned-By: /etc/apt/keyrings/packages.mozilla.org.asc\n' \
       > /etc/apt/sources.list.d/mozilla.sources && \
-    printf "Package: *\nPin: origin packages.mozilla.org\nPin-Priority: 1000\n" \
+    printf 'Package: *\nPin: origin packages.mozilla.org\nPin-Priority: 1000\n' \
       > /etc/apt/preferences.d/mozilla && \
     apt-get update && \
     apt-get install -y --no-install-recommends firefox && \
@@ -25,3 +25,10 @@ RUN apt-get update && \
     dpkg -i google-chrome-stable_current_amd64.deb || apt-get -f install -y && \
     rm -f google-chrome-stable_current_amd64.deb && \
     rm -rf /var/lib/apt/lists/*
+
+# ソースをイメージに焼き込む。Forgejo の runner は dind を使い、dind は
+# ジョブコンテナのファイルシステムを見られないため compose の bind mount
+# (`source: .`) が dind 側の空ディレクトリに解決され、テストが実行できなかった。
+COPY . /app
+RUN chmod +x /app/gradlew
+WORKDIR /app
