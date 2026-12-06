@@ -43,19 +43,40 @@ jobs:
           echo "VERSION_NUMBER=${VERSION#v}" >> $GITHUB_OUTPUT
           echo "Extracted version: $VERSION"
 
+      # gh CLI は act イメージに無く、Forgejo では動かない。同じ REST API を
+      # curl で叩く (github.com / Forgejo ともに /repos/.../releases 相当がある)。
       - name: Check if release already exists
         id: check_release
-        run: |
-          VERSION="${{ steps.extract_version.outputs.VERSION }}"
-          if gh release view "$VERSION" >/dev/null 2>&1; then
-            echo "exists=true" >> $GITHUB_OUTPUT
-            echo "Release $VERSION already exists"
-          else
-            echo "exists=false" >> $GITHUB_OUTPUT
-            echo "Release $VERSION does not exist"
-          fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API_URL: ${{ github.api_url }}
+          SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ steps.extract_version.outputs.VERSION }}
+        run: |
+          set -eu
+          api="${API_URL:-}"
+          if [ -z "$api" ]; then
+            case "$SERVER_URL" in
+              https://github.com) api="https://api.github.com" ;;
+              *) api="$SERVER_URL/api/v3" ;;
+            esac
+          fi
+          code=$(curl -sS -o /tmp/rel.json -w '%{http_code}' \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$api/repos/$REPO/releases/tags/$VERSION" || echo 000)
+          if [ "$code" = "200" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release $VERSION already exists"
+          elif [ "$code" = "404" ]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Release $VERSION does not exist"
+          else
+            echo "::error::release の取得に失敗した (HTTP $code)"
+            cat /tmp/rel.json || true
+            exit 1
+          fi
 
       - name: Set up JDK 21
         if: steps.check_release.outputs.exists == 'false'
@@ -93,20 +114,55 @@ jobs:
       - name: Create Release (without tag)
         if: steps.check_release.outputs.exists == 'false'
         id: create_release
-        run: |
-          VERSION="${{ steps.extract_version.outputs.VERSION }}"
-
-          gh release create "$VERSION" \
-            --title "Release $VERSION" \
-            --generate-notes \
-            --draft=false \
-            --prerelease=false \
-            app-cli/build/libs/kinfra-cli-*.jar \
-            app-web/build/libs/kinfra-web-*.jar
-
-          echo "Created release: $VERSION"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          API_URL: ${{ github.api_url }}
+          SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ steps.extract_version.outputs.VERSION }}
+        run: |
+          set -eu
+          api="${API_URL:-}"
+          if [ -z "$api" ]; then
+            case "$SERVER_URL" in
+              https://github.com) api="https://api.github.com" ;;
+              *) api="$SERVER_URL/api/v3" ;;
+            esac
+          fi
+          auth=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
+
+          # タグ無しで release を作る (gh release create と同等)。
+          # generate_release_notes は Forgejo 未対応の可能性があるので、
+          # 失敗したら body を空で作り直す。
+          body=$(printf '{"tag_name":"%s","name":"Release %s","draft":false,"prerelease":false,"generate_release_notes":true}' "$VERSION" "$VERSION")
+          code=$(curl -sS -o /tmp/newrel.json -w '%{http_code}' -X POST "${auth[@]}" \
+            -H "Content-Type: application/json" -d "$body" \
+            "$api/repos/$REPO/releases" || echo 000)
+          if [ "$code" != "201" ]; then
+            body=$(printf '{"tag_name":"%s","name":"Release %s","draft":false,"prerelease":false}' "$VERSION" "$VERSION")
+            code=$(curl -sS -o /tmp/newrel.json -w '%{http_code}' -X POST "${auth[@]}" \
+              -H "Content-Type: application/json" -d "$body" \
+              "$api/repos/$REPO/releases" || echo 000)
+          fi
+          if [ "$code" != "201" ]; then
+            echo "::error::release の作成に失敗した (HTTP $code)"
+            cat /tmp/newrel.json || true
+            exit 1
+          fi
+          rid=$(python3 -c 'import json,sys;print(json.load(open("/tmp/newrel.json"))["id"])')
+          echo "Created release $VERSION (id=$rid)"
+
+          # アセットを添付する
+          for f in app-cli/build/libs/kinfra-cli-*.jar app-web/build/libs/kinfra-web-*.jar; do
+            [ -f "$f" ] || { echo "::error::アセットが無い: $f"; exit 1; }
+            name=$(basename "$f")
+            code=$(curl -sS -o /tmp/up.json -w '%{http_code}' -X POST "${auth[@]}" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@$f" \
+              "$api/repos/$REPO/releases/$rid/assets?name=$name" || echo 000)
+            echo "  upload $name -> HTTP $code"
+            [ "$code" = "201" ] || { cat /tmp/up.json || true; exit 1; }
+          done
 
       - name: Skip release creation
         if: steps.check_release.outputs.exists == 'true'
