@@ -34,6 +34,11 @@ jobs:
 
       # --no-build: イメージは上でビルド済み。compose に build を残してある
       # のはローカル実行用。
+      # dind は全ジョブで共有される。main と dev の ktcp が同時に走ると、
+      # 同じ compose プロジェクト名 (ディレクトリ名由来の "kinfra") で
+      # コンテナ kinfra-test-1 が衝突し、片方が "has been recreated" になって
+      # exit 143 で落ちる (2026-12-06 実測: run 2377/2378)。run_id で分離する。
+      - run: echo "COMPOSE_PROJECT_NAME=kinfra-${{ github.run_id }}" >> "$GITHUB_ENV"
       - run: docker compose -f compose.test.yml up --no-build test --exit-code-from test
       - run: docker compose -f compose.test.yml logs
         if: always()
